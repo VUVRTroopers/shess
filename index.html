@@ -2178,6 +2178,11 @@
             piece.gameData.fractures.push({ points: crack, progress: 0 });
         }
 
+        // How far from the center a piece can be before it is out. The CPU's simulation uses this too.
+        function getOutOfBoundsRadius() {
+            return BOARD_CONFIG.wallEnabled ? DOHYO_RADIUS + 50 : DOHYO_RADIUS;
+        }
+
         function buildWall() {
 			// 1. Clear any existing walls from the physics world
 			const existingWalls = Composite.allBodies(engine.world).filter(b => b.gameData && b.gameData.isWall);
@@ -2204,7 +2209,7 @@
 						isStatic: true, angle: angle, restitution: BOARD_CONFIG.wallRestitution, friction: 0.1, render: { visible: false } 
 					});
 					
-					segment.gameData = { isWall: true, type: 'Wall', player: 0 }; 
+					segment.gameData = { isWall: true, type: 'Wall', player: 0, thickness: wallThickness, length: segmentLength }; 
 					wallBodies.push(segment);
 				}
 				Composite.add(engine.world, wallBodies);
@@ -2963,8 +2968,7 @@
                     Composite.allBodies(engine.world).forEach(b => {
                         let clone;
                         if (b.gameData && b.gameData.type === 'Wall') {
-                            const segmentLength = (2 * Math.PI * (DOHYO_RADIUS + 20) / 64) + 5;
-                            clone = Bodies.rectangle(b.position.x, b.position.y, 40, segmentLength, {
+                            clone = Bodies.rectangle(b.position.x, b.position.y, b.gameData.thickness, b.gameData.length, {
                                 isStatic: true, angle: b.angle, restitution: b.restitution, friction: b.friction
                             });
                         } else {
@@ -2980,6 +2984,8 @@
                         Composite.add(simEngine.world, clone);
                         if (b === candidate.piece) simCpuPiece = clone;
                     });
+
+                    const outOfBoundsRadius = getOutOfBoundsRadius();
 
                     function fastForwardSandbox(ticks) {
                         for(let t = 0; t < ticks; t++) {
@@ -3018,7 +3024,8 @@
                             
                             for (let i = currentSimBodies.length - 1; i >= 0; i--) {
                                 let b = currentSimBodies[i];
-                                let isOOB = Math.sqrt(Math.pow(b.position.x - CENTER, 2) + Math.pow(b.position.y - CENTER, 2)) > DOHYO_RADIUS;
+                                if (b.gameData.type === 'Wall') continue; // The wall sits outside the arena, so never treat it as out
+                                let isOOB = Math.sqrt(Math.pow(b.position.x - CENTER, 2) + Math.pow(b.position.y - CENTER, 2)) > outOfBoundsRadius;
                                 let isShattered = b.gameData.sturdiness <= 0;
                                 if (isOOB || isShattered) {
                                     Composite.remove(simEngine.world, b);
@@ -3297,7 +3304,7 @@
                     if (!b.gameData) continue;
                     if (gameState.status === 'TRANSITIONING') continue;
                     const dist = Math.sqrt(Math.pow(b.position.x - CENTER, 2) + Math.pow(b.position.y - CENTER, 2));
-                    const isOOB = dist > (BOARD_CONFIG.wallEnabled ? DOHYO_RADIUS + 50 : DOHYO_RADIUS);
+                    const isOOB = dist > getOutOfBoundsRadius();
                     const isShattered = b.gameData.sturdiness <= 0;
 
                     if (isOOB || isShattered) {
