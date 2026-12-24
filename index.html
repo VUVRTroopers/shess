@@ -1016,6 +1016,7 @@
         const P1_PROMO_LINE = 650; const P2_PROMO_LINE = 150;
         const P1_COLOR = '#C0C0C0'; const P2_COLOR = '#2b2b2b'; 
         const DAMAGE_SCALAR = 0.02; 
+        const LAUNCH_SPEED_PER_DRAG = 0.0005 * Math.pow(1000 / 60, 2); // Speed a flick gives a piece, per pixel of drag
 
         const PATHS = {
             King:   "M 12 2 L 12 4 L 10 4 L 10 6 L 12 6 L 12 8 L 10 8 L 10 10 L 14 10 L 14 8 L 12 8 L 12 6 L 14 6 L 14 4 L 12 4 L 12 2 z M 8 11 L 8 14 L 16 14 L 16 11 L 8 11 z M 8 15 L 8 19 L 16 19 L 16 15 L 8 15 z M 6 20 L 6 22 L 18 22 L 18 20 L 6 20 z",
@@ -1531,7 +1532,7 @@
 
         // --- 2. GAME STATE & NETWORKING ---
         let gameState = {
-            status: 'PLAYING', turn: 1, activePiece: null, dragStart: null, mousePos: { x: 0, y: 0 },
+            status: 'PLAYING', turn: 1, activePiece: null, dragStart: null, isAiming: false, mousePos: { x: 0, y: 0 },
             capturedByP1: [], capturedByP2: [], promotingPiece: null, opponentAim: null 
         };
 
@@ -2364,7 +2365,7 @@
             // Note: We DO NOT call Composite.clear(engine.world) here anymore!
             // We also do not reset globalPieceIdCounter, because existing pieces keep their IDs.
 
-            gameState = { status: 'TRANSITIONING', turn: 1, activePiece: null, dragStart: null, mousePos: { x: 0, y: 0 }, capturedByP1: [], capturedByP2: [], promotingPiece: null, opponentAim: null };
+            gameState = { status: 'TRANSITIONING', turn: 1, activePiece: null, dragStart: null, isAiming: false, mousePos: { x: 0, y: 0 }, capturedByP1: [], capturedByP2: [], promotingPiece: null, opponentAim: null };
             rematchVotes = { 1: false, 2: false };
             cpuConfig.isThinking = false;
             
@@ -2565,6 +2566,7 @@
 							anim.body.collisionFilter.mask = 0xFFFFFFFF; // Force standard collisions!
 							Matter.Body.setVelocity(anim.body, {x: 0, y: 0});
 							Matter.Body.setAngularVelocity(anim.body, 0);
+							anim.body.gameData.fractures = []; // Fully healed, so old cracks can't resurface later
 						}
 					});
 					
@@ -2781,6 +2783,8 @@
             }
         }
 
+        const MIN_DRAG_PX = 6; // Releasing this close to where you pressed (in screen pixels) is a tap, not a shot
+
         const handlePointerDown = (e) => {
             if (e.button !== 0 || gameState.status !== 'PLAYING') return;
             if ((networkMode === 'GUEST' || networkMode === 'HOST') && gameState.turn !== myPlayerNumber) return;
@@ -2792,10 +2796,8 @@
             const piece = Query.point(Composite.allBodies(engine.world), clickPos).find(b => b.gameData && b.gameData.player === gameState.turn);
             
             if (piece) {
-                gameState.activePiece = piece; gameState.dragStart = { x: piece.position.x, y: piece.position.y }; gameState.mousePos = clickPos;
+                gameState.activePiece = piece; gameState.dragStart = { x: e.clientX, y: e.clientY }; gameState.isAiming = false; gameState.mousePos = clickPos;
                 window.addEventListener('pointermove', handlePointerMove); window.addEventListener('pointerup', handlePointerUp); window.addEventListener('pointercancel', handlePointerUp); window.addEventListener('blur', handleCancelDrag); window.addEventListener('contextmenu', handleCancelDrag);
-                
-                if (conn && networkMode !== 'LOCAL') conn.send({ type: 'ACTION_AIM', pieceId: piece.gameData.id, mousePos: clickPos });
             }
         };
 
@@ -2808,6 +2810,7 @@
 			
 			// 1. ALWAYS update local mousePos instantly so the player's own line stays 100% fluid
 			gameState.mousePos = { x: (e.clientX - rect.left) * sX, y: (e.clientY - rect.top) * sY };
+			gameState.isAiming = Math.hypot(e.clientX - gameState.dragStart.x, e.clientY - gameState.dragStart.y) >= MIN_DRAG_PX;
 			
 			// 2. THROTTLE the network send to a max of 20 times a second (every 50ms)
 			const now = Date.now();
@@ -2821,7 +2824,7 @@
 				
 				conn.send({ 
 					type: 'ACTION_AIM', 
-					pieceId: gameState.activePiece.gameData.id, 
+					pieceId: gameState.isAiming ? gameState.activePiece.gameData.id : null, 
 					mousePos: truncatedMousePos 
 				});
 				
@@ -2839,6 +2842,13 @@
         const handlePointerUp = (e) => {
             if (!gameState.activePiece) return;
             window.removeEventListener('pointermove', handlePointerMove); window.removeEventListener('pointerup', handlePointerUp); window.removeEventListener('pointercancel', handlePointerUp); window.removeEventListener('blur', handleCancelDrag); window.removeEventListener('contextmenu', handleCancelDrag);
+
+            // A tap, or dragging back to where you started, cancels the shot instead of using up the turn
+            if (!gameState.isAiming) {
+                if (conn && networkMode !== 'LOCAL') conn.send({ type: 'ACTION_AIM', pieceId: null });
+                gameState.activePiece = null; gameState.dragStart = null;
+                return;
+            }
 
             const pMaxDrag = gameState.activePiece.gameData.maxDrag;
             let dx = gameState.activePiece.position.x - gameState.mousePos.x, dy = gameState.activePiece.position.y - gameState.mousePos.y, distance = Math.sqrt(dx * dx + dy * dy);
@@ -2951,7 +2961,7 @@
             if (isKnight && dist <= piece.gameData.maxHop + 15) { shot.damage = 28; return shot; } // Landing shove + follow-up hit
 
             // Air friction drains speed evenly over distance, so launch speed / friction is how far a slide travels
-            const launchSpeed = piece.gameData.maxDrag * 0.0005 * Math.pow(1000 / 60, 2);
+            const launchSpeed = piece.gameData.maxDrag * LAUNCH_SPEED_PER_DRAG;
             const reach = launchSpeed / Math.max(0.002, piece.frictionAir);
             const gap = Math.max(0, dist - piece.gameData.radius - target.gameData.radius);
             if (gap >= reach) return shot;
@@ -3455,30 +3465,37 @@
 
         // --- 10. RENDERING & PROCEDURAL FRACTURES ---
         const SKINS = {
-			'Classic':      { arena: '#dbdbdb', rim: '#2c1e16', danger: '#b71c1c', glow: 'rgba(183, 28, 28, 0.15)' },
+			'Classic':      { arena: '#0a0a0a', rim: '#2c1e16', danger: '#b71c1c', glow: 'rgba(183, 28, 28, 0.15)' },
 			'Wood':         { arena: '#e3c598', rim: '#4a2c11', danger: '#8b0000', glow: 'rgba(139, 0, 0, 0.15)' },
 			'Checkerboard': { arena: '#222222', rim: '#0a0a0a', danger: '#8A2BE2', glow: 'rgba(138, 43, 226, 0.15)' },
 			'Felt':         { arena: '#357a58', rim: '#1b4332', danger: '#ffb703', glow: 'rgba(255, 183, 3, 0.15)' },
 			'Marble':       { arena: '#ffffff', rim: '#b0b0b0', danger: '#111111', glow: 'rgba(0, 0, 0, 0.1)' }
 		};
 
-		Events.on(render, 'beforeRender', () => {
-			const ctx = render.context;
+		// Matter.js wipes the canvas after 'beforeRender', so the arena is painted in 'afterRender', underneath
+		// what is already there. That means drawing from the top layer down: rim markings first, floor last.
+		function drawArena(ctx) {
 			const skin = SKINS[BOARD_CONFIG.skin] || SKINS['Classic'];
+			ctx.save();
+			ctx.globalCompositeOperation = 'destination-over';
 
-			// Draw the main arena floor
-			ctx.beginPath(); ctx.arc(CENTER, CENTER, DOHYO_RADIUS, 0, 2 * Math.PI); ctx.fillStyle = skin.arena; ctx.fill();
-			
 			// Draw the danger rims using the dynamic skin colors
 			if (!BOARD_CONFIG.wallEnabled) {
+				ctx.beginPath(); ctx.arc(CENTER, CENTER, DOHYO_RADIUS - 4, 0, 2 * Math.PI); ctx.lineWidth = 8; ctx.strokeStyle = skin.glow; ctx.stroke();
+				ctx.save(); ctx.beginPath(); ctx.arc(CENTER, CENTER, DOHYO_RADIUS, 0, 2 * Math.PI); ctx.lineWidth = 4; ctx.strokeStyle = skin.danger; ctx.setLineDash([15, 10]); ctx.stroke(); ctx.restore();
 				ctx.save(); ctx.beginPath(); ctx.arc(CENTER, CENTER, DOHYO_RADIUS + 12, 0, 2 * Math.PI); ctx.lineWidth = 24; ctx.strokeStyle = skin.rim; ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 20; ctx.stroke(); ctx.restore();
-				ctx.save(); ctx.beginPath(); ctx.arc(CENTER, CENTER, DOHYO_RADIUS, 0, 2 * Math.PI); ctx.lineWidth = 4; ctx.strokeStyle = skin.danger; ctx.setLineDash([15, 10]); ctx.stroke();
-				ctx.beginPath(); ctx.arc(CENTER, CENTER, DOHYO_RADIUS - 4, 0, 2 * Math.PI); ctx.lineWidth = 8; ctx.strokeStyle = skin.glow; ctx.stroke(); ctx.restore();
 			}
-		});
+
+			// Draw the main arena floor, which reaches out to the wall when there is one
+			const floorRadius = BOARD_CONFIG.wallEnabled ? DOHYO_RADIUS + 25 : DOHYO_RADIUS;
+			ctx.beginPath(); ctx.arc(CENTER, CENTER, floorRadius, 0, 2 * Math.PI); ctx.fillStyle = skin.arena; ctx.fill();
+			ctx.restore();
+		}
 
         Events.on(render, 'afterRender', () => {
 			const ctx = render.context;
+			drawArena(ctx);
+
 			[...Composite.allBodies(engine.world)]
 				.filter(b => b.gameData && b.gameData.type !== 'Wall') // Ignore walls
 				.sort((a, b) => (a.gameData && a.gameData.isHopping ? 1 : 0) - (b.gameData && b.gameData.isHopping ? 1 : 0)).forEach(b => {
@@ -3551,54 +3568,55 @@
 
                     ctx.restore();
                 }
-				// ==========================================
-				// NEW: HEAVY CHUNK SHATTER EFFECT
-				// ==========================================
-				if (visualParticles.length > 0) {
-					ctx.save();
-					for (let i = visualParticles.length - 1; i >= 0; i--) {
-						let p = visualParticles[i];
-						
-						// Heavy friction so they barely move apart before dissolving
-						p.vx *= 0.85;   
-						p.vy *= 0.85;
-						p.spin *= 0.90;
+            });
 
-						p.x += p.vx;
-						p.y += p.vy;
-						p.rotation += p.spin;
-						p.life -= p.decay;
+			// ==========================================
+			// NEW: HEAVY CHUNK SHATTER EFFECT
+			// ==========================================
+			if (visualParticles.length > 0) {
+				ctx.save();
+				for (let i = visualParticles.length - 1; i >= 0; i--) {
+					let p = visualParticles[i];
+					
+					// Heavy friction so they barely move apart before dissolving
+					p.vx *= 0.85;   
+					p.vy *= 0.85;
+					p.spin *= 0.90;
 
-						if (p.life <= 0) { 
-							visualParticles.splice(i, 1);
-							continue;
-						}
+					p.x += p.vx;
+					p.y += p.vy;
+					p.rotation += p.spin;
+					p.life -= p.decay;
 
-						ctx.save();
-						ctx.translate(p.x, p.y);
-						ctx.rotate(p.rotation);
-						
-						// Linear fade out
-						ctx.globalAlpha = Math.max(0, p.life); 
-						ctx.fillStyle = p.color;
-						
-						// Draw the heavy wedge (pie slice)
-						ctx.beginPath();
-						ctx.moveTo(0, 0); // Start at the center of the shattered piece
-						ctx.arc(0, 0, p.radius, p.startAngle, p.endAngle);
-						ctx.closePath();
-						ctx.fill();
-						
-						// Optional: Draw a faint border so the chunks stand out from each other instantly
-						ctx.lineWidth = 1;
-						ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
-						ctx.stroke();
-						
-						ctx.restore();
+					if (p.life <= 0) { 
+						visualParticles.splice(i, 1);
+						continue;
 					}
+
+					ctx.save();
+					ctx.translate(p.x, p.y);
+					ctx.rotate(p.rotation);
+					
+					// Linear fade out
+					ctx.globalAlpha = Math.max(0, p.life); 
+					ctx.fillStyle = p.color;
+					
+					// Draw the heavy wedge (pie slice)
+					ctx.beginPath();
+					ctx.moveTo(0, 0); // Start at the center of the shattered piece
+					ctx.arc(0, 0, p.radius, p.startAngle, p.endAngle);
+					ctx.closePath();
+					ctx.fill();
+					
+					// Optional: Draw a faint border so the chunks stand out from each other instantly
+					ctx.lineWidth = 1;
+					ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+					ctx.stroke();
+					
 					ctx.restore();
 				}
-            });
+				ctx.restore();
+			}
 			
 			// NEW: Draw the Forcefield Dome ON TOP of the pieces!
 			if (BOARD_CONFIG.wallEnabled) {
@@ -3664,14 +3682,16 @@
 			    // ========================================================
 			    // TWEAK 1: PROJECTED DISTANCE
 			    // ========================================================
-			    // In physics, travel distance correlates inversely with friction.
-			    // TUNE THIS SCALAR: Increase it to make all lines longer, decrease to make them shorter.
-			    // 0.06 is a good baseline to closely match Matter.js's stopping distance.
-			    const projectionScalar = 0.11; 
-			    
+			    // A slide covers launch speed / air friction, so the line ends where the piece would stop if it hits nothing.
 			    // Avoid dividing by zero if a piece has 0 air friction (like in the IceRink preset!)
 			    const safeFriction = Math.max(0.005, piece.frictionAir); 
-			    const projectedDist = distance * (projectionScalar / safeFriction);
+			    let projectedDist = distance * LAUNCH_SPEED_PER_DRAG / safeFriction;
+
+			    // Landing a hop costs 15% of the speed, which shortens whatever slide is left
+			    if (piece.gameData.type === 'Knight') {
+			        const hopDist = Math.min(powerRatio * piece.gameData.maxHop, projectedDist);
+			        projectedDist = hopDist + (projectedDist - hopDist) * 0.85;
+			    }
 			    
 			    // Normalize the vector (find the pure direction) and apply the projected distance
 			    let nX = dx / distance;
@@ -3681,13 +3701,17 @@
 			    const projectedX = start.x + (nX * projectedDist);
 			    const projectedY = start.y + (nY * projectedDist);
 			
+			    // A faint contrasting edge keeps the lines readable on every arena floor
+			    const haloColor = piece.gameData.player === 1 ? 'rgba(0, 0, 0, 0.45)' : 'rgba(255, 255, 255, 0.3)';
+
 			    // --- Draw the Knight's Hop Radius ---
 			    if (piece.gameData.type === 'Knight') {
 			        ctx.beginPath(); 
 			        ctx.arc(start.x, start.y, powerRatio * piece.gameData.maxHop, 0, 2 * Math.PI);
+			        ctx.setLineDash([8, 8]); 
+			        ctx.lineWidth = 4; ctx.strokeStyle = haloColor; ctx.stroke();
 			        ctx.lineWidth = 2; 
 			        ctx.strokeStyle = piece.gameData.player === 1 ? 'rgba(192, 192, 192, 0.8)' : 'rgba(138, 43, 226, 0.8)'; 
-			        ctx.setLineDash([8, 8]); 
 			        ctx.stroke(); 
 			        ctx.setLineDash([]); 
 			    }
@@ -3706,18 +3730,19 @@
 			    
 			    // Draw to our new physics-projected coordinates instead of just the drag distance
 			    ctx.lineTo(projectedX, projectedY); 
-			    ctx.lineWidth = 4;
-			    ctx.strokeStyle = piece.gameData.player === 1 ? 'rgba(255, 255, 255, 0.5)' : 'rgba(138, 43, 226, 0.5)'; 
 			    
 			    // Apply our dynamically scaling dashes
 			    ctx.setLineDash([dashSize, gapSize]); 
+			    ctx.lineWidth = 6.5; ctx.strokeStyle = haloColor; ctx.stroke();
+			    ctx.lineWidth = 4;
+			    ctx.strokeStyle = piece.gameData.player === 1 ? 'rgba(255, 255, 255, 0.5)' : 'rgba(138, 43, 226, 0.5)'; 
 			    ctx.stroke(); 
 			    
 			    // Always reset the line dash when done so other UI elements don't get dashed borders!
 			    ctx.setLineDash([]); 
 			};
 
-            if (gameState.activePiece && gameState.status === 'PLAYING') {
+            if (gameState.activePiece && gameState.isAiming && gameState.status === 'PLAYING') {
                 drawAimLine(gameState.activePiece, gameState.mousePos);
             }
             
