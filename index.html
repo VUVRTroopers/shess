@@ -726,7 +726,7 @@
                 <input type="checkbox" id="conf-wall-enable" onchange="toggleWallSlider()" style="width: 16px; height: 16px; accent-color: #8A2BE2; cursor: pointer;">
                 <label for="conf-wall-enable" style="cursor: pointer; user-select: none;">Perimeter Wall</label>
             </div>
-            <div class="config-row" id="wall-rest-row" style="display: none;">
+            <div class="config-row" id="wall-rest-row" style="display: none;" title="0 lets each piece rebound with its own bounciness. Above 1, the wall adds speed.">
                 Wall Bounciness <input type="range" id="conf-wall-rest" min="0" max="2.0" step="0.1"> <input type="number" id="val-wall-rest" class="config-input-num" step="0.1">
             </div>
             
@@ -1137,7 +1137,7 @@
         };
         
         // --- IMMUTABLE DEFAULTS ---
-        const DEFAULT_BOARD_CONFIG = { wallEnabled: true, wallRestitution: 0.8, skin: 'Classic' };
+        const DEFAULT_BOARD_CONFIG = { wallEnabled: true, wallRestitution: 0, skin: 'Classic' }; // 0 = pieces rebound with only their own bounciness
         const DEFAULT_BRAIN_CONFIG = JSON.parse(JSON.stringify(BRAIN_PRESETS['Skilled']));
 
         // --- MUTABLE LIVE STATE ---
@@ -2265,6 +2265,36 @@
             return BOARD_CONFIG.wallEnabled ? DOHYO_RADIUS + 50 : DOHYO_RADIUS;
         }
 
+        // A wall bouncier than 1 adds speed on every hit. On slippery boards that runs away until pieces cross half the
+        // wall in one tick and get pushed out the far side, so limit their speed and put any that slip through back inside.
+        const MAX_BOUNCE_SPEED = 35; // Shots start at 14 or less by default
+        function containBouncingPieces(bodies) {
+            if (!BOARD_CONFIG.wallEnabled || BOARD_CONFIG.wallRestitution <= 1) return;
+            const wallFace = DOHYO_RADIUS + 25;
+            bodies.forEach(b => {
+                if (b.gameData.type === 'Wall' || b.gameData.isHopping) return; // Hops can still clear the wall
+                const speed = Math.min(b.speed, MAX_BOUNCE_SPEED);
+                const dx = b.position.x - CENTER, dy = b.position.y - CENTER, dist = Math.hypot(dx, dy);
+                if (dist > wallFace + 10) {
+                    const edge = wallFace - b.gameData.radius;
+                    Body.setPosition(b, { x: CENTER + dx / dist * edge, y: CENTER + dy / dist * edge });
+                    Body.setVelocity(b, { x: -dx / dist * speed, y: -dy / dist * speed });
+                } else if (b.speed > speed) {
+                    Body.setVelocity(b, { x: b.velocity.x * speed / b.speed, y: b.velocity.y * speed / b.speed });
+                }
+            });
+        }
+
+        // One segment of the arena wall, used by the live game and the CPU's sandbox
+        function createWallSegment(x, y, angle, thickness, length, restitution) {
+            const segment = Bodies.rectangle(x, y, thickness, length, { isStatic: true, angle: angle, render: { visible: false } });
+            // Matter.js resets a static body's bounce to 0 while creating it, so it has to be set afterwards.
+            // In a collision it uses whichever bounce is higher, the wall's or the piece's.
+            segment.restitution = restitution;
+            segment.gameData = { isWall: true, type: 'Wall', player: 0, thickness: thickness, length: length };
+            return segment;
+        }
+
         function buildWall() {
 			// 1. Clear any existing walls from the physics world
 			const existingWalls = Composite.allBodies(engine.world).filter(b => b.gameData && b.gameData.isWall);
@@ -2287,12 +2317,7 @@
 					const y = CENTER + Math.sin(angle) * radius;
 					const segmentLength = (2 * Math.PI * radius / numSegments) + 5; 
 
-					const segment = Bodies.rectangle(x, y, wallThickness, segmentLength, {
-						isStatic: true, angle: angle, restitution: BOARD_CONFIG.wallRestitution, friction: 0.1, render: { visible: false } 
-					});
-					
-					segment.gameData = { isWall: true, type: 'Wall', player: 0, thickness: wallThickness, length: segmentLength }; 
-					wallBodies.push(segment);
+					wallBodies.push(createWallSegment(x, y, angle, wallThickness, segmentLength, BOARD_CONFIG.wallRestitution));
 				}
 				Composite.add(engine.world, wallBodies);
 			}
@@ -2972,9 +2997,7 @@
             sourceBodies.forEach(b => {
                 let clone;
                 if (b.gameData.type === 'Wall') {
-                    clone = Bodies.rectangle(b.position.x, b.position.y, b.gameData.thickness, b.gameData.length, {
-                        isStatic: true, angle: b.angle, restitution: b.restitution, friction: b.friction
-                    });
+                    clone = createWallSegment(b.position.x, b.position.y, b.angle, b.gameData.thickness, b.gameData.length, b.restitution);
                 } else {
                     clone = Bodies.circle(b.position.x, b.position.y, b.gameData.radius, {
                         frictionAir: b.frictionAir, restitution: b.restitution, friction: b.friction
@@ -3004,6 +3027,7 @@
             for (let t = 0; t < maxTicks; t++) {
                 Engine.update(simEngine, 1000 / 60);
                 const bodies = Composite.allBodies(simEngine.world);
+                containBouncingPieces(bodies);
                 landHoppingPieces(bodies);
 
                 let isMoving = false;
@@ -3399,6 +3423,7 @@
             if (networkMode !== 'GUEST') {
                 const bodies = Composite.allBodies(engine.world);
                 
+                containBouncingPieces(bodies);
                 landHoppingPieces(bodies, (knight, other, nX, nY) => {
                     let angleOnOther = Math.atan2(-nY, -nX) - other.angle;
                     generateImpactCrack(other, angleOnOther);
