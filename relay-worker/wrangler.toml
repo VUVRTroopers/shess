@@ -1,0 +1,14 @@
+name = "shess-relay"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Shows errors under the Worker's Logs tab
+[observability]
+enabled = true
+
+# At most 20 passwords a minute per visitor. The game asks for about one an hour.
+[[ratelimits]]
+name = "VISITOR_LIMIT"
+namespace_id = "1001"
+simple = { limit = 20, period = 60 }

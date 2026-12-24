@@ -1276,6 +1276,7 @@
                 // If it's closed, open it and close settings
                 panel.classList.add('is-open');
                 closeSettings();
+                prepareRelay(); // The room code is in here, so a friend may be about to join
             }
         };
 		
@@ -1562,40 +1563,76 @@
             return result;
         }
 
-        const peer = new Peer(generateRoomCode(), {
-            config: {
-                'iceServers': [
-                    // Primary: Try to connect for free via Google STUN
-                    { urls: 'stun:stun.l.google.com:19302' },
-                    { urls: 'stun:stun1.l.google.com:19302' },
-                    
-                    // Fallback: If trapped behind a Symmetric NAT, use the relay
-                    {
-						urls: "turn:global.relay.metered.ca:80",
-						username: "e06d2442d26bb95c172d2b18",
-						credential: "4WudM/Ql9M96dEF0",
-					},
-					{
-						urls: "turn:global.relay.metered.ca:80?transport=tcp",
-						username: "e06d2442d26bb95c172d2b18",
-						credential: "4WudM/Ql9M96dEF0",
-					},
-					{
-						urls: "turn:global.relay.metered.ca:443",
-						username: "e06d2442d26bb95c172d2b18",
-						credential: "4WudM/Ql9M96dEF0",
-					},
-					{
-						urls: "turns:global.relay.metered.ca:443?transport=tcp",
-						username: "e06d2442d26bb95c172d2b18",
-						credential: "4WudM/Ql9M96dEF0",
-					}
-                ]
+        // Players whose networks block a direct link need a relay. Its passwords come from a small Worker (see relay-worker/)
+        // that makes ones that expire, so there is nothing in this page worth copying.
+        const RELAY_URL = ''; // The Worker's address, such as https://shess-relay.example.workers.dev
+
+        // Adding ?relay-only to the address forces every match through the relay, to check that it works
+        const isRelayOnly = new URLSearchParams(location.search).has('relay-only');
+
+        // Try to connect directly for free, with Google's help
+        const DIRECT_SERVERS = [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' }
+        ];
+
+        // The old relay, used only until RELAY_URL is filled in. Its password is public, so delete it after that.
+        const OLD_RELAY_SERVERS = [
+            {
+                urls: "turn:global.relay.metered.ca:80",
+                username: "e06d2442d26bb95c172d2b18",
+                credential: "4WudM/Ql9M96dEF0",
+            },
+            {
+                urls: "turn:global.relay.metered.ca:80?transport=tcp",
+                username: "e06d2442d26bb95c172d2b18",
+                credential: "4WudM/Ql9M96dEF0",
+            },
+            {
+                urls: "turn:global.relay.metered.ca:443",
+                username: "e06d2442d26bb95c172d2b18",
+                credential: "4WudM/Ql9M96dEF0",
+            },
+            {
+                urls: "turns:global.relay.metered.ca:443?transport=tcp",
+                username: "e06d2442d26bb95c172d2b18",
+                credential: "4WudM/Ql9M96dEF0",
             }
-        });
+        ];
+
+        // PeerJS reads this each time a link is made, so relay passwords can be filled in later
+        const linkConfig = {
+            iceServers: RELAY_URL ? DIRECT_SERVERS : [...DIRECT_SERVERS, ...OLD_RELAY_SERVERS],
+            iceTransportPolicy: isRelayOnly ? 'relay' : 'all'
+        };
+
+        const peer = new Peer(generateRoomCode(), { config: linkConfig });
+
+        const RELAY_REFRESH_MS = 60 * 60 * 1000; // Much shorter than the passwords last, so a match never starts with one about to run out
+        let relayRequest = null;
+        let relayRefreshAt = 0;
+
+        // Gets a relay password if there isn't a recent one. Without it the game can still connect directly, so this never fails.
+        function prepareRelay() {
+            if (RELAY_URL && Date.now() >= relayRefreshAt) {
+                relayRefreshAt = Date.now() + RELAY_REFRESH_MS;
+                relayRequest = fetch(RELAY_URL)
+                    .then(answer => { if (!answer.ok) throw new Error(`the relay answered ${answer.status}`); return answer.json(); })
+                    .then(relay => { linkConfig.iceServers = [...DIRECT_SERVERS, ...relay.iceServers]; })
+                    .catch(err => {
+                        console.warn('No relay password, so only direct connections will work:', err);
+                        relayRefreshAt = Date.now() + 10000; // Try again soon
+                    });
+            }
+            return relayRequest;
+        }
+
+        // A player with the menu open may be waiting for a friend, so keep their password fresh
+        setInterval(() => { if (relayRequest && !conn) prepareRelay(); }, 60000);
 		
         let conn = null; // The open link to the opponent, if there is one
         let joiningConn = null; // A link this player has asked for that hasn't opened yet
+        let joinAttempt = 0; // Goes up whenever a join is started or called off
         let networkMode = 'LOCAL'; 
         let myPlayerNumber = 1; 
         let rematchVotes = { 1: false, 2: false };
@@ -1671,6 +1708,7 @@
 		function cancelJoin() {
 			const oldConn = joiningConn;
 			joiningConn = null;
+			joinAttempt++;
 			if (oldConn) oldConn.close();
 		}
 
@@ -1768,18 +1806,24 @@
 
         peer.on('connection', (connection) => setupConnection(connection, 'HOST'));
 
-        window.connectToPeer = () => {
+        window.connectToPeer = async () => {
             const id = document.getElementById('friend-id-input').value.trim().toUpperCase();
             if(!id) return;
             cancelJoin();
-
-            // peer.connect() returns nothing while the server is out of reach
-            const connection = id === peer.id ? null : peer.connect(id);
-            if (!connection) return handleJoinFailed();
+            if (id === peer.id) return handleJoinFailed();
 
             const statusText = document.getElementById('network-status');
             statusText.textContent = 'Status: Connecting...';
             statusText.style.color = '';
+
+            // Opening the menu has usually fetched the relay password already. If it's slow, go ahead without it.
+            const attempt = joinAttempt;
+            await Promise.race([prepareRelay(), new Promise(resolve => setTimeout(resolve, 3000))]);
+            if (attempt !== joinAttempt) return; // The player moved on in the meantime
+
+            // peer.connect() returns nothing while the server is out of reach
+            const connection = peer.connect(id);
+            if (!connection) return handleJoinFailed();
             joiningConn = connection;
             setupConnection(connection, 'GUEST');
         };
