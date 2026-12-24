@@ -750,7 +750,7 @@
             <div class="config-row">Size (Radius) <input type="range" id="conf-rad" min="10" max="50" step="1"> <input type="number" id="val-rad" class="config-input-num"></div>
             <div class="config-row">Max Drag <input type="range" id="conf-drag" min="20" max="200" step="5"> <input type="number" id="val-drag" class="config-input-num"></div>
             <div class="config-row">Sturdiness <input type="range" id="conf-hp" min="10" max="2000" step="10"> <input type="number" id="val-hp" class="config-input-num"></div>
-            <div class="config-row">Jump Radius <input type="range" id="conf-hop" min="0" max="300" step="5"> <input type="number" id="val-hop" class="config-input-num"></div>
+            <div class="config-row" title="How far this piece hops over others at full power. 0 keeps it sliding along the board.">Jump Radius <input type="range" id="conf-hop" min="0" max="300" step="5"> <input type="number" id="val-hop" class="config-input-num"></div>
         </div>
 
         <div id="settings-cpu" style="display: none;">
@@ -2811,11 +2811,22 @@
         const canvas = render.canvas;
         canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-        function executeFlick(piece, force, isKnight, hopDist) {
-            if (isKnight) {
-                piece.gameData.isHopping = true; piece.gameData.hopStartPos = { x: piece.position.x, y: piece.position.y };
-                piece.gameData.targetHopDistance = hopDist; piece.collisionFilter.mask = 0x0000;
-            }
+        // Any piece with a Jump Radius hops. By default that's only the knight.
+        const canHop = piece => piece.gameData.maxHop > 0;
+
+        // How far a full-power hop really carries. Slow pieces run out of speed and land before their Jump Radius.
+        const getHopReach = piece => Math.min(piece.gameData.maxHop, piece.gameData.maxDrag * LAUNCH_SPEED_PER_DRAG / Math.max(0.002, piece.frictionAir));
+
+        // Lifts a piece off the board: it touches nothing until landHoppingPieces brings it down
+        function startHop(piece, hopDist) {
+            piece.gameData.isHopping = true;
+            piece.gameData.hopStartPos = { x: piece.position.x, y: piece.position.y };
+            piece.gameData.targetHopDistance = hopDist;
+            piece.collisionFilter.mask = 0x0000;
+        }
+
+        function executeFlick(piece, force, isHop, hopDist) {
+            if (isHop) startHop(piece, hopDist);
             Body.applyForce(piece, piece.position, force);
             AudioEngine.playFlick((piece.position.x - CENTER) / (CANVAS_SIZE / 2));
             gameState.status = 'WAITING_FOR_STOP';
@@ -2853,11 +2864,11 @@
                     // We lowered the scalar slightly from 0.08 to 0.06, because since BOTH
                     // pieces are now moving away from each other, they will separate very quickly!
                     const forceOnTarget = 0.06 * other.mass;
-                    const forceOnKnight = 0.06 * b.mass;
+                    const forceOnHopper = 0.06 * b.mass;
                     Body.applyForce(other, other.position, { x: nX * forceOnTarget, y: nY * forceOnTarget });
-                    Body.applyForce(b, b.position, { x: -nX * forceOnKnight, y: -nY * forceOnKnight });
+                    Body.applyForce(b, b.position, { x: -nX * forceOnHopper, y: -nY * forceOnHopper });
 
-                    // Knight shockwave deals flat damage
+                    // The landing shockwave deals flat damage
                     other.gameData.sturdiness -= 5;
 
                     if (onLandingHit) onLandingHit(b, other, nX, nY);
@@ -2940,14 +2951,14 @@
             if (conn && networkMode !== 'LOCAL') conn.send({ type: 'ACTION_AIM', pieceId: null });
 
             const force = { x: dx * 0.0005 * gameState.activePiece.mass, y: dy * 0.0005 * gameState.activePiece.mass };
-            const isKnight = gameState.activePiece.gameData.type === 'Knight';
+            const isHop = canHop(gameState.activePiece);
             const hopDist = distance / pMaxDrag * gameState.activePiece.gameData.maxHop;
 
             if (networkMode === 'GUEST') {
                 AudioEngine.playFlick((gameState.activePiece.position.x - CENTER) / (CANVAS_SIZE / 2));
-                conn.send({ type: 'ACTION_FLICK', bodyId: gameState.activePiece.gameData.id, force: force, isKnight: isKnight, hopDist: hopDist });
+                conn.send({ type: 'ACTION_FLICK', bodyId: gameState.activePiece.gameData.id, force: force, isKnight: isHop, hopDist: hopDist }); // Named isKnight so older versions of the game understand it
             } else {
-                executeFlick(gameState.activePiece, force, isKnight, hopDist);
+                executeFlick(gameState.activePiece, force, isHop, hopDist);
             }
             
             gameState.activePiece = null; gameState.dragStart = null;
@@ -3015,12 +3026,7 @@
         function playSandboxShot(simEngine, shot, maxTicks) {
             const piece = shot.piece;
             const force = shot.power * piece.gameData.maxDrag * 0.0005 * piece.mass;
-            if (piece.gameData.type === 'Knight') {
-                piece.gameData.isHopping = true;
-                piece.gameData.hopStartPos = { x: piece.position.x, y: piece.position.y };
-                piece.gameData.targetHopDistance = shot.power * piece.gameData.maxHop;
-                piece.collisionFilter.mask = 0x0000;
-            }
+            if (canHop(piece)) startHop(piece, shot.power * piece.gameData.maxHop);
             Body.applyForce(piece, piece.position, { x: Math.cos(shot.angle) * force, y: Math.sin(shot.angle) * force });
 
             const outOfBoundsRadius = getOutOfBoundsRadius();
@@ -3047,12 +3053,16 @@
         function estimateShot(bodies, piece, target) {
             const dx = target.position.x - piece.position.x, dy = target.position.y - piece.position.y;
             const dist = Math.max(0.01, Math.hypot(dx, dy));
-            const isKnight = piece.gameData.type === 'Knight';
+            const isHop = canHop(piece);
             const shot = { piece: piece, angle: Math.atan2(dy, dx), power: 1, dist: dist, damage: 0, blocked: false };
 
-            // Knights pull back just far enough to land on their target
-            if (isKnight) shot.power = Math.min(1, dist / Math.max(1, piece.gameData.maxHop));
-            if (isKnight && dist <= piece.gameData.maxHop + 15) { shot.damage = 28; return shot; } // Landing shove + follow-up hit
+            // Hopping pieces pull back just far enough to land on their target
+            const hopReach = getHopReach(piece);
+            if (isHop) shot.power = Math.min(1, dist / hopReach);
+            if (isHop && dist <= hopReach + 15) {
+                shot.damage = 5 + piece.mass * 23 / 35; // Landing shove + follow-up hit, which grows with mass (28 for a standard knight)
+                return shot;
+            }
 
             // Air friction drains speed evenly over distance, so launch speed / friction is how far a slide travels
             const launchSpeed = piece.gameData.maxDrag * LAUNCH_SPEED_PER_DRAG;
@@ -3065,7 +3075,7 @@
             shot.blocked = bodies.some(o => {
                 if (o === piece || o === target || o.gameData.type === 'Wall') return false;
                 const oX = o.position.x - piece.position.x, oY = o.position.y - piece.position.y;
-                if (isKnight && Math.hypot(oX, oY) < piece.gameData.maxHop) return false; // Hops straight over it
+                if (isHop && Math.hypot(oX, oY) < hopReach) return false; // Hops straight over it
                 const along = oX * nX + oY * nY;
                 return along > 0 && along < dist && Math.abs(oX * nY - oY * nX) < (piece.gameData.radius + o.gameData.radius) * 0.8;
             });
@@ -3340,11 +3350,11 @@
             const pMaxDrag = move.piece.gameData.maxDrag;
             let dragDist = pMaxDrag;
 
-            if (move.piece.gameData.type === 'Knight') {
-                let idealDrag = (move.dist / Math.max(1, move.piece.gameData.maxHop)) * pMaxDrag;
-                dragDist = Math.min(idealDrag, pMaxDrag);
-            } else if (move.type === 'flee' || move.type === 'march') { 
+            if (move.type === 'flee' || move.type === 'march') { 
                 dragDist = pMaxDrag; 
+            } else if (canHop(move.piece)) {
+                let idealDrag = (move.dist / getHopReach(move.piece)) * pMaxDrag;
+                dragDist = Math.min(idealDrag, pMaxDrag);
             } else {
                 if (move.dist < 100 && cpuConfig.difficulty !== 'Skilled' && cpuConfig.difficulty !== 'Custom') { dragDist = pMaxDrag * 0.6; }
                 if (cpuConfig.difficulty === 'Easy') dragDist *= (0.6 + Math.random() * 0.4);
@@ -3397,7 +3407,7 @@
                         if (isStale()) return;
                         gameState.opponentAim = null;
                         const force = { x: -dragDx * 0.0005 * piece.mass, y: -dragDy * 0.0005 * piece.mass };
-                        executeFlick(piece, force, piece.gameData.type === 'Knight', shot.power * piece.gameData.maxHop);
+                        executeFlick(piece, force, canHop(piece), shot.power * piece.gameData.maxHop);
                         cpuConfig.isThinking = false;
                     }, 400);
                 }
@@ -3424,10 +3434,10 @@
                 const bodies = Composite.allBodies(engine.world);
                 
                 containBouncingPieces(bodies);
-                landHoppingPieces(bodies, (knight, other, nX, nY) => {
+                landHoppingPieces(bodies, (hopper, other, nX, nY) => {
                     let angleOnOther = Math.atan2(-nY, -nX) - other.angle;
                     generateImpactCrack(other, angleOnOther);
-                    AudioEngine.playClack(1.0, (knight.position.x - CENTER) / (CANVAS_SIZE / 2));
+                    AudioEngine.playClack(1.0, (hopper.position.x - CENTER) / (CANVAS_SIZE / 2));
                 });
 
                 // OOB and SHATTERING CHECK
@@ -3823,7 +3833,7 @@
 			    let projectedDist = distance * LAUNCH_SPEED_PER_DRAG / safeFriction;
 
 			    // Landing a hop costs 15% of the speed, which shortens whatever slide is left
-			    if (piece.gameData.type === 'Knight') {
+			    if (canHop(piece)) {
 			        const hopDist = Math.min(powerRatio * piece.gameData.maxHop, projectedDist);
 			        projectedDist = hopDist + (projectedDist - hopDist) * 0.85;
 			    }
@@ -3839,10 +3849,10 @@
 			    // A faint contrasting edge keeps the lines readable on every arena floor
 			    const haloColor = piece.gameData.player === 1 ? 'rgba(0, 0, 0, 0.45)' : 'rgba(255, 255, 255, 0.3)';
 
-			    // --- Draw the Knight's Hop Radius ---
-			    if (piece.gameData.type === 'Knight') {
+			    // --- Draw the Hop Radius ---
+			    if (canHop(piece)) {
 			        ctx.beginPath(); 
-			        ctx.arc(start.x, start.y, powerRatio * piece.gameData.maxHop, 0, 2 * Math.PI);
+			        ctx.arc(start.x, start.y, powerRatio * getHopReach(piece), 0, 2 * Math.PI);
 			        ctx.setLineDash([8, 8]); 
 			        ctx.lineWidth = 4; ctx.strokeStyle = haloColor; ctx.stroke();
 			        ctx.lineWidth = 2; 
