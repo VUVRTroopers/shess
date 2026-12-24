@@ -1594,7 +1594,8 @@
             }
         });
 		
-        let conn = null;
+        let conn = null; // The open link to the opponent, if there is one
+        let joiningConn = null; // A link this player has asked for that hasn't opened yet
         let networkMode = 'LOCAL'; 
         let myPlayerNumber = 1; 
         let rematchVotes = { 1: false, 2: false };
@@ -1611,8 +1612,10 @@
 		};
 
         peer.on('open', (id) => {
+            reconnectDelay = 5000;
             const idElem = document.getElementById('my-peer-id');
             idElem.textContent = id;
+            idElem.style.color = '';
             idElem.onclick = async () => {
                 try {
                     await navigator.clipboard.writeText(id);
@@ -1628,20 +1631,48 @@
             };
         });
 		
+		// PeerJS's server is only needed to join a friend. Local and CPU games never use it, and two linked players
+		// talk to each other directly, so an error here must never touch a game that is being played.
+		// An opponent leaving is picked up by the 'close' event in setupConnection instead.
 		peer.on('error', (err) => {
 			console.error('PeerJS Network Error:', err.type, err);
-			
-			// Force the UI out of the "Connecting..." purgatory
-			const statusText = document.getElementById('network-status');
-			if (statusText) {
-				statusText.textContent = 'Status: Connection Failed';
-				statusText.style.color = '#ff5252'; // Turn text red
-				statusText.style.fontWeight = 'bold';
-			}
-			
-			unlockMenuUI();
-			window.handleQuit(true); // Force a local reset
+			if (joiningConn) handleJoinFailed();
 		});
+
+		// Losing the server (a Wi-Fi blip, a phone going to sleep) stops the room code from working, so keep trying to get it back
+		let reconnectDelay = 5000;
+		peer.on('disconnected', () => {
+			const idElem = document.getElementById('my-peer-id');
+			idElem.textContent = 'Offline';
+			idElem.style.color = '#999';
+			idElem.onclick = null;
+			
+			setTimeout(() => { if (peer.disconnected && !peer.destroyed) peer.reconnect(); }, reconnectDelay);
+			reconnectDelay = Math.min(reconnectDelay * 2, 60000);
+		});
+
+		// Shows a problem in the menu for a moment, then goes back to describing the current game
+		function showConnectionProblem(message) {
+			const statusText = document.getElementById('network-status');
+			statusText.textContent = message;
+			statusText.style.color = '#ff5252';
+			setTimeout(() => {
+				if (statusText.textContent !== message) return;
+				statusText.textContent = networkMode === 'CPU' ? `Status: VS CPU (${cpuConfig.difficulty})` : 'Status: Local Match';
+				statusText.style.color = '';
+			}, 3500);
+		}
+
+		function handleJoinFailed() {
+			cancelJoin();
+			showConnectionProblem('Status: Connection Failed');
+		}
+
+		function cancelJoin() {
+			const oldConn = joiningConn;
+			joiningConn = null;
+			if (oldConn) oldConn.close();
+		}
 
         // ==========================================
         // --- UI LOCKDOWN FUNCTIONS ---
@@ -1700,31 +1731,22 @@
             }
         }
 
-        peer.on('connection', (connection) => {
-			// If a new connection comes in while we are already hosting, 
-			// assume the old guest ghosted/crashed. Kick the dead connection and accept the new one!
-			if (networkMode === 'HOST' || networkMode === 'GUEST') {
-				if (conn && conn.open) {
-					conn.close(); 
-				}
-			}
-			
-			conn = connection;
-			networkMode = 'HOST'; myPlayerNumber = 1; cpuConfig.enabled = false;
-			document.getElementById('challenge-select').value = 'Standard';
-			setupConnection();
-		});
+        peer.on('connection', (connection) => setupConnection(connection, 'HOST'));
 
         window.connectToPeer = () => {
             const id = document.getElementById('friend-id-input').value.trim().toUpperCase();
             if(!id) return;
-            document.getElementById('network-status').textContent = 'Status: Connecting...';
-            document.getElementById('challenge-select').value = 'Standard';
-            
-            networkMode = 'GUEST'; myPlayerNumber = 2; cpuConfig.enabled = false;
-            
-            conn = peer.connect(id); 
-            setupConnection();
+            cancelJoin();
+
+            // peer.connect() returns nothing while the server is out of reach
+            const connection = id === peer.id ? null : peer.connect(id);
+            if (!connection) return handleJoinFailed();
+
+            const statusText = document.getElementById('network-status');
+            statusText.textContent = 'Status: Connecting...';
+            statusText.style.color = '';
+            joiningConn = connection;
+            setupConnection(connection, 'GUEST');
         };
 
         window.handleChallengeChange = () => {
@@ -1850,7 +1872,8 @@
 		// --------------------------------------------------------------------
 
         window.startCPUMatch = () => {
-            if (conn) { conn.close(); conn = null; }
+            cancelJoin();
+            if (conn) { const oldConn = conn; conn = null; oldConn.close(); }
             networkMode = 'CPU';
             cpuConfig.enabled = true;
             cpuConfig.playerNumber = parseInt(document.getElementById('cpu-color').value);
@@ -1860,31 +1883,38 @@
             // Notice we removed the "currentChallenge =" line here because the dropdown already handled it!
             
             document.getElementById('network-status').textContent = `Status: VS CPU (${cpuConfig.difficulty})`;
+            document.getElementById('network-status').style.color = '';
             document.getElementById('menu-panel').classList.remove('is-open');
             resetGame();
         };
 
-        function setupConnection() {
-            const initNetworkPlay = () => {
-                if (networkMode === 'GUEST') {
-                    // Tell the host our data channel is fully open and ready to receive!
-                    lockMenuUI(false); // Lock the guest's UI
-                    conn.send({ type: 'GUEST_READY' });
-                } else if (networkMode === 'HOST') {
-                    lockMenuUI(true); // Lock the host's UI
-                }
+        // Both players keep the game they are in until the link has actually opened
+        function setupConnection(connection, role) {
+            const startNetworkPlay = () => {
+                if (role === 'GUEST' && joiningConn !== connection) return connection.close(); // The player moved on in the meantime
+                if (joiningConn === connection) joiningConn = null;
+                cancelJoin();
+
+                // If we already had an opponent, assume they ghosted or crashed and let the new one take over
+                const oldConn = conn;
+                conn = connection;
+                if (oldConn) oldConn.close();
+
+                networkMode = role; myPlayerNumber = role === 'HOST' ? 1 : 2; cpuConfig.enabled = false;
+                document.getElementById('challenge-select').value = 'Standard';
+                lockMenuUI(role === 'HOST');
+
+                // Tell the host our data channel is fully open and ready to receive!
+                if (role === 'GUEST') conn.send({ type: 'GUEST_READY' });
             };
 
-            // THE BULLETPROOF FIX: Check if the data channel is already open.
-            // If it is, execute immediately. If not, wait for the event.
-            if (conn.open) {
-                initNetworkPlay();
-            } else {
-                conn.on('open', initNetworkPlay);
-            }
+            if (connection.open) startNetworkPlay();
+            else connection.on('open', startNetworkPlay);
 
-            conn.on('data', (data) => handleNetworkData(data));
-            conn.on('close', () => window.handleQuit(true));
+            // Ignore anything a replaced or cancelled link still has to say
+            connection.on('data', (data) => { if (conn === connection) handleNetworkData(data); });
+            connection.on('close', () => { if (conn === connection) window.handleQuit(true); });
+            connection.on('error', () => { if (joiningConn === connection) handleJoinFailed(); });
         }
 
         function handleNetworkData(data) {
@@ -2641,26 +2671,12 @@
 			// 1. Instantly lock the game back to local to shield against ghost packets
 			networkMode = 'LOCAL'; 
 
+			// 2. Let go of the opponent, with a short delay before closing so the QUIT packet escapes first
 			if (conn) {
-				// 2. Use PeerJS's native .off() to safely deafen the connection
-				try {
-					conn.off('data'); 
-					conn.off('close'); // Prevent PeerJS from double-triggering handleQuit when we close it!
-				} catch(e) {}
-
-				if (!fromNetwork) {
-					window.safeNetSend({ type: 'QUIT' }); 
-				}
-				
-				// 3. Keep the delay so the QUIT packet successfully escapes before execution
-				setTimeout(() => {
-					if (conn) {
-						try { conn.close(); } catch(e) {} 
-						conn = null;
-					}
-				}, 150);
-			} else {
+				if (!fromNetwork) window.safeNetSend({ type: 'QUIT' });
+				const oldConn = conn;
 				conn = null;
+				setTimeout(() => oldConn.close(), 150);
 			}
 
 			myPlayerNumber = 1; 
@@ -2670,20 +2686,10 @@
 			
 			unlockMenuUI(); 
 			
-			const statusElem = document.getElementById('network-status');
-			statusElem.textContent = fromNetwork ? 'Status: Opponent Disconnected' : 'Status: Local Match';
-			statusElem.style.color = fromNetwork ? '#ff5252' : ''; 
+			document.getElementById('network-status').textContent = 'Status: Local Match';
+			if (fromNetwork) showConnectionProblem('Status: Opponent Disconnected');
 			
 			resetGame();
-			
-			if (fromNetwork) {
-				setTimeout(() => { 
-					if (networkMode === 'LOCAL') {
-						statusElem.textContent = 'Status: Local Match'; 
-						statusElem.style.color = ''; 
-					}
-				}, 3500);
-			}
 		};
 
         // --- 6. GAME RULES & PROMOTION ---
