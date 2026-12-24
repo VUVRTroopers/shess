@@ -758,11 +758,13 @@
             <div class="config-row">Moves Evaluated <input type="range" id="ai-breadth" min="1" max="12" step="1"> <input type="number" id="val-ai-breadth" class="config-input-num"></div>
             <div class="config-row">Sim Ticks (Time) <input type="range" id="ai-ticks" min="30" max="300" step="10"> <input type="number" id="val-ai-ticks" class="config-input-num"></div>
             
+            <div id="ai-weights">
             <div style="font-size: 11px; color: #8A2BE2; margin-bottom: 5px; margin-top: 15px; text-transform: uppercase; font-weight: bold;">Heuristic Weights</div>
-            <div class="config-row">Bloodthirst <input type="range" id="ai-blood" min="0" max="2000" step="100"> <input type="number" id="val-ai-blood" class="config-input-num"></div>
-            <div class="config-row">King Execution <input type="range" id="ai-assassin" min="0" max="10000" step="500"> <input type="number" id="val-ai-assassin" class="config-input-num"></div>
-            <div class="config-row">Self-Preservation <input type="range" id="ai-loss" min="0.5" max="3.0" step="0.1"> <input type="number" id="val-ai-loss" class="config-input-num" step="0.1"></div>
-            <div class="config-row">Flee/Cowardice <input type="range" id="ai-flee" min="0" max="2000" step="100"> <input type="number" id="val-ai-flee" class="config-input-num"></div>
+            <div class="config-row" title="How much the CPU wants to smash your pieces">Bloodthirst <input type="range" id="ai-blood" min="0" max="2000" step="100"> <input type="number" id="val-ai-blood" class="config-input-num"></div>
+            <div class="config-row" title="How single-mindedly the CPU goes after your king">King Execution <input type="range" id="ai-assassin" min="0" max="10000" step="500"> <input type="number" id="val-ai-assassin" class="config-input-num"></div>
+            <div class="config-row" title="How much the CPU minds its own pieces and king getting hurt">Self-Preservation <input type="range" id="ai-loss" min="0.5" max="3.0" step="0.1"> <input type="number" id="val-ai-loss" class="config-input-num" step="0.1"></div>
+            <div class="config-row" title="How hard the CPU works to keep its king out of danger">Flee/Cowardice <input type="range" id="ai-flee" min="0" max="2000" step="100"> <input type="number" id="val-ai-flee" class="config-input-num"></div>
+            </div>
         </div>
         
 		<div style="font-size: 11px; color: #8A2BE2; margin-bottom: 5px; margin-top: 15px; text-transform: uppercase; font-weight: bold;">Presets</div>
@@ -1044,7 +1046,7 @@
 			
 			"IceRink": {
 				board: { wallEnabled: true, wallRestitution: 0.5 },
-				brain: { breadth: 6, inaccuracy: 0 }, // AI needs to think harder about sliding
+				brain: { breadth: 10, inaccuracy: 0 }, // AI needs to think harder about sliding
 				pieces: {
 					King: { frictionAir: 0.01 }, Queen: { frictionAir: 0.005 },
 					Rook: { frictionAir: 0.002 }, Bishop: { frictionAir: 0.002 },
@@ -1426,7 +1428,13 @@
 			document.getElementById('ai-assassin').value = STAGING_BRAIN.assassin; document.getElementById('val-ai-assassin').value = STAGING_BRAIN.assassin;
 			document.getElementById('ai-loss').value = STAGING_BRAIN.lossAversion; document.getElementById('val-ai-loss').value = STAGING_BRAIN.lossAversion;
 			document.getElementById('ai-flee').value = STAGING_BRAIN.cowardice; document.getElementById('val-ai-flee').value = STAGING_BRAIN.cowardice;
+			dimUnusedWeights();
 		};
+
+		// With only one move evaluated the CPU doesn't plan ahead, so the weights have nothing to steer
+		function dimUnusedWeights() {
+			document.getElementById('ai-weights').style.opacity = document.getElementById('val-ai-breadth').value > 1 ? 1 : 0.35;
+		}
 
 		window.saveConfig = function() {
 			// 1. Make sure the absolute latest DOM values are saved to staging
@@ -1525,6 +1533,7 @@
             document.getElementById('ai-'+id).addEventListener('input', function() { document.getElementById('val-ai-'+id).value = this.value; });
             document.getElementById('val-ai-'+id).addEventListener('input', function() { document.getElementById('ai-'+id).value = this.value; });
         });
+        ['ai-breadth', 'val-ai-breadth'].forEach(id => document.getElementById(id).addEventListener('input', dimUnusedWeights));
 		
 		// Add this one line below your existing two-way binding arrays:
         document.getElementById('conf-wall-rest').addEventListener('input', function() { document.getElementById('val-wall-rest').value = this.value; });
@@ -2888,6 +2897,19 @@
         const CPU_LOOKAHEAD_TURNS = 4; // How many follow-up turns are played out after each candidate shot
         const CPU_MAX_THINK_MS = 2000; // Slow devices stop searching here and play the best shot found so far
 
+        // Turns the CPU Brain sliders into weights for the planner. Every weight is 1 at the default setting.
+        // The powers make the full slider range noticeable: pieces are worth far less than kings, and
+        // Self-Preservation only goes up to twice its default.
+        function getPersonality(brain) {
+            const relative = key => Math.max(0, brain[key]) / DEFAULT_BRAIN_CONFIG[key];
+            return {
+                enemyPieces: Math.pow(relative('bloodthirst'), 2), // Bloodthirst: smashing pieces
+                enemyKing: relative('assassin'),                   // King Execution: hurting and threatening the enemy king
+                ownLosses: Math.pow(relative('lossAversion'), 3),  // Self-Preservation: keeping its own pieces and king healthy
+                kingDanger: relative('cowardice')                  // Flee: getting its king out of the line of fire
+            };
+        }
+
         // Builds a throwaway copy of a board that shots can be tried out in
         function createSandbox(sourceBodies) {
             const simEngine = Engine.create();
@@ -2990,40 +3012,67 @@
                 .sort((a, b) => b.threat - a.threat);
         }
 
+        // The best threat in a list from getKingThreats, in king health. The second-best counts a little too,
+        // since a single threat is easier to stop.
+        const sumThreats = threats => (threats[0] ? threats[0].threat : 0) + 0.3 * (threats[1] ? threats[1].threat : 0);
+
         // How good a sandbox board is for the CPU: pieces and health left, plus who is threatening whose king
-        function scoreSandbox(bodies, brain) {
+        function scoreSandbox(bodies, personality) {
             const cpu = cpuConfig.playerNumber, rival = cpu === 1 ? 2 : 1;
             const cpuKing = findKing(bodies, cpu), rivalKing = findKing(bodies, rival);
+            const ATTACK_BIAS = 1.5; // Trading evenly is worth it: hurting the enemy counts for more than being hurt
             let score = 0;
 
             bodies.forEach(b => {
                 if (b.gameData.type === 'Wall') return;
                 const hpRatio = Math.max(0, b.gameData.sturdiness / Math.max(1, b.gameData.maxSturdiness));
                 const value = PIECE_VALUES[b.gameData.type] * (0.5 + 0.5 * hpRatio); // A battered piece is worth less
-                score += b.gameData.player === cpu ? value : -value * brain.lossAversion;
+                if (b.gameData.player === cpu) score += value * personality.ownLosses;
+                else score -= value * ATTACK_BIAS * (b === rivalKing ? personality.enemyKing : personality.enemyPieces);
             });
 
+            // Winning and losing outweigh everything else, whatever the personality
             if (!cpuKing) score -= 100000;
             if (!rivalKing) score += 100000;
             if (cpuKing && rivalKing) {
-                // Threats are measured in king health, so convert them to the same scale as the piece values.
-                // The second-best threat counts a little too, since a single threat is easier to stop.
+                // Threats are measured in king health, so convert them to the same scale as the piece values
                 const hpValue = king => PIECE_VALUES.King * 0.5 / Math.max(1, king.gameData.maxSturdiness);
-                const total = threats => (threats[0] ? threats[0].threat : 0) + 0.3 * (threats[1] ? threats[1].threat : 0);
-                score += 0.7 * total(getKingThreats(bodies, cpu)) * hpValue(rivalKing) * brain.lossAversion;
-                score -= 0.7 * total(getKingThreats(bodies, rival)) * hpValue(cpuKing);
+                score += 0.7 * sumThreats(getKingThreats(bodies, cpu)) * hpValue(rivalKing) * ATTACK_BIAS * personality.enemyKing;
+                score -= 0.7 * sumThreats(getKingThreats(bodies, rival)) * hpValue(cpuKing) * personality.kingDanger;
             }
             return score;
         }
 
+        // The slide that would leave the CPU's king facing the least danger
+        function findKingEscape(bodies, king) {
+            const rival = king.gameData.player === 1 ? 2 : 1;
+            const reach = king.gameData.maxDrag * LAUNCH_SPEED_PER_DRAG / Math.max(0.005, king.frictionAir);
+            let bestAngle = 0, leastDanger = Infinity;
+            for (let i = 0; i < 16; i++) {
+                const angle = i * Math.PI / 8;
+                const position = { x: king.position.x + Math.cos(angle) * reach, y: king.position.y + Math.sin(angle) * reach };
+                if (Math.hypot(position.x - CENTER, position.y - CENTER) > DOHYO_RADIUS - king.gameData.radius) continue;
+                const movedKing = { position: position, gameData: king.gameData };
+                const danger = sumThreats(getKingThreats(bodies.map(b => b === king ? movedKing : b), rival));
+                if (danger < leastDanger) { leastDanger = danger; bestAngle = angle; }
+            }
+            return { piece: king, angle: bestAngle, power: 1 };
+        }
+
         // Shortlists shots worth simulating: at the enemy king (even blocked ones, which open up lanes),
-        // at the pieces threatening the CPU's own king, pawns marching to promote, and the king retreating
-        function getCPUShotCandidates(bodies, brain) {
+        // at the pieces threatening the CPU's own king, pawns marching to promote, and the king retreating.
+        // The personality moves each kind up or down the list.
+        function getCPUShotCandidates(bodies, brain, personality) {
             const cpu = cpuConfig.playerNumber, rival = cpu === 1 ? 2 : 1;
             const rivalKing = findKing(bodies, rival);
             const attackers = getKingThreats(bodies, rival).filter(shot => shot.threat > 4).slice(0, 2);
             const setupPriority = { 'Queen': 16, 'Bishop': 12, 'Knight': 11, 'Rook': 7, 'Pawn': 3, 'King': -20 };
             const candidates = [];
+
+            // A CPU that wants pieces more than the king also looks for pieces to smash
+            const prey = personality.enemyPieces > personality.enemyKing
+                ? bodies.filter(b => b.gameData.player === rival && b !== rivalKing) : [];
+            const targets = new Set([...attackers.map(shot => shot.piece), ...prey]);
 
             bodies.filter(b => b.gameData.player === cpu).forEach(piece => {
                 const type = piece.gameData.type;
@@ -3031,12 +3080,23 @@
                 const kingShot = estimateShot(bodies, piece, rivalKing);
                 const isCleanHit = kingShot.damage > 0 && !kingShot.blocked && type !== 'King';
                 kingShot.priority = isCleanHit ? 20 + kingShot.damage : setupPriority[type] - kingShot.dist * 0.01;
+                if (kingShot.priority > 0) kingShot.priority *= personality.enemyKing;
                 candidates.push(kingShot);
 
-                attackers.forEach(attacker => {
-                    const shot = estimateShot(bodies, piece, attacker.piece);
+                targets.forEach(target => {
+                    const shot = estimateShot(bodies, piece, target);
                     if (shot.damage <= 0 || shot.blocked) return;
-                    shot.priority = 14 + attacker.threat * 0.5 + shot.damage * 0.2;
+                    shot.priority = 0;
+
+                    const attacker = attackers.find(a => a.piece === target);
+                    if (attacker) shot.priority = (14 + attacker.threat * 0.5) * Math.max(1, personality.kingDanger) + shot.damage * 0.2;
+
+                    if (prey.includes(target)) {
+                        // Worth the health it knocks off, plus half the piece's value for finishing it
+                        const { type: targetType, sturdiness, maxSturdiness } = target.gameData;
+                        const gain = 0.5 * Math.min(1, shot.damage / Math.max(1, maxSturdiness)) + (shot.damage >= sturdiness ? 0.5 : 0);
+                        shot.priority = Math.max(shot.priority, (10 + PIECE_VALUES[targetType] * gain * 0.1) * personality.enemyPieces);
+                    }
                     candidates.push(shot);
                 });
 
@@ -3044,8 +3104,9 @@
                     const toPromo = (cpu === 1 ? P2_PROMO_LINE : P1_PROMO_LINE) - piece.position.y;
                     if (Math.abs(toPromo) < 250) candidates.push({ piece: piece, angle: toPromo < 0 ? -Math.PI / 2 : Math.PI / 2, power: 1, priority: 12 });
                 }
-                if (type === 'King') {
-                    candidates.push({ piece: piece, angle: Math.atan2(CENTER - piece.position.y, CENTER - piece.position.x), power: 1, priority: 10 });
+                if (type === 'King' && personality.kingDanger > 0) {
+                    candidates.push({ piece: piece, angle: Math.atan2(CENTER - piece.position.y, CENTER - piece.position.x), power: 1, priority: 10 * personality.kingDanger });
+                    if (personality.kingDanger > 1) candidates.push({ ...findKingEscape(bodies, piece), priority: 12 * personality.kingDanger });
                 }
             });
 
@@ -3054,14 +3115,14 @@
 
         // Plays one shot in a sandbox, then a few turns of both sides taking their best shot at each other's king.
         // This is a generator so planCPUShot can pause it after every simulated shot.
-        function* evaluateCPUShot(bodies, shot, brain) {
+        function* evaluateCPUShot(bodies, shot, brain, personality) {
             const sandbox = createSandbox(bodies);
             const simBodies = () => Composite.allBodies(sandbox.engine.world);
             const isDecided = () => !findKing(simBodies(), 1) || !findKing(simBodies(), 2);
 
             playSandboxShot(sandbox.engine, { ...shot, piece: sandbox.clones.get(shot.piece) }, brain.ticks);
             yield;
-            if (isDecided()) return scoreSandbox(simBodies(), brain);
+            if (isDecided()) return scoreSandbox(simBodies(), personality);
 
             // Average the last two turns, so neither side is judged just after its own shot
             let total = 0;
@@ -3071,18 +3132,19 @@
                 const reply = getKingThreats(simBodies(), player)[0];
                 if (reply) playSandboxShot(sandbox.engine, reply, brain.ticks);
                 yield;
-                if (isDecided()) return scoreSandbox(simBodies(), brain);
-                if (turn >= CPU_LOOKAHEAD_TURNS - 2) total += scoreSandbox(simBodies(), brain);
+                if (isDecided()) return scoreSandbox(simBodies(), personality);
+                if (turn >= CPU_LOOKAHEAD_TURNS - 2) total += scoreSandbox(simBodies(), personality);
             }
             return total / 2;
         }
 
         function* searchCPUShots(brain) {
             const bodies = Composite.allBodies(engine.world);
+            const personality = getPersonality(brain);
             const startTime = performance.now();
             let bestShot = null, bestScore = -Infinity;
-            for (const shot of getCPUShotCandidates(bodies, brain)) {
-                const score = yield* evaluateCPUShot(bodies, shot, brain);
+            for (const shot of getCPUShotCandidates(bodies, brain, personality)) {
+                const score = yield* evaluateCPUShot(bodies, shot, brain, personality);
                 if (score > bestScore) { bestScore = score; bestShot = shot; }
                 if (performance.now() - startTime > CPU_MAX_THINK_MS) break;
             }
