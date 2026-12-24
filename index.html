@@ -1674,20 +1674,55 @@
 			if (oldConn) oldConn.close();
 		}
 
+		// A crashed browser or a dead connection sends no goodbye, so linked players ping each other to notice.
+		// This counts checks instead of measuring time: a device that was asleep itself wasn't listening,
+		// so it mustn't blame the opponent for the silence when it wakes up.
+		const PING_INTERVAL_MS = 2000;
+		const WARN_AFTER_CHECKS = 4; // Tell the player after about 8 seconds of silence
+		const GIVE_UP_AFTER_CHECKS = 23; // End the match after about 45, so a glance at another app doesn't cost it
+		let silentChecks = null; // Stays null until the opponent's first ping, because older versions of the game never send one
+
+		setInterval(() => {
+			if (!conn) return;
+			window.safeNetSend({ type: 'PING' });
+			if (silentChecks === null) return;
+
+			silentChecks++;
+			if (silentChecks >= GIVE_UP_AFTER_CHECKS) return window.handleQuit(true);
+			if (silentChecks >= WARN_AFTER_CHECKS) {
+				if (silentChecks === WARN_AFTER_CHECKS) document.getElementById('menu-panel').classList.add('is-open');
+				const secondsLeft = (GIVE_UP_AFTER_CHECKS - silentChecks) * PING_INTERVAL_MS / 1000;
+				const statusText = document.getElementById('network-status');
+				statusText.textContent = `Status: Opponent Not Responding (${secondsLeft}s)`;
+				statusText.style.color = '#ffb300';
+			}
+		}, PING_INTERVAL_MS);
+
+		// Any message proves the opponent is still there
+		function noteOpponentAlive(data) {
+			if (silentChecks === null && data.type !== 'PING') return;
+			if (silentChecks >= WARN_AFTER_CHECKS) showOnlineStatus(networkMode === 'HOST');
+			silentChecks = 0;
+		}
+
         // ==========================================
         // --- UI LOCKDOWN FUNCTIONS ---
         // ==========================================
-        function lockMenuUI(isHost) {
-            // 1. Force the menu open
-            document.getElementById('menu-panel').classList.add('is-open');
-
-            // 2. Update the Status Text and make it pop
+        function showOnlineStatus(isHost) {
             const statusText = document.getElementById('network-status');
             if (statusText) {
                 statusText.textContent = isHost ? 'Status: Opponent Joined!' : 'Status: Connected to Host!';
                 statusText.style.color = '#00FF00'; // Bright green
                 statusText.style.fontWeight = 'bold';
             }
+        }
+
+        function lockMenuUI(isHost) {
+            // 1. Force the menu open
+            document.getElementById('menu-panel').classList.add('is-open');
+
+            // 2. Update the Status Text and make it pop
+            showOnlineStatus(isHost);
 
             // 3. Disable all pre-game settings to lock the state
             document.getElementById('challenge-select').disabled = true;
@@ -1904,6 +1939,9 @@
                 document.getElementById('challenge-select').value = 'Standard';
                 lockMenuUI(role === 'HOST');
 
+                silentChecks = null;
+                conn.send({ type: 'PING' });
+
                 // Tell the host our data channel is fully open and ready to receive!
                 if (role === 'GUEST') conn.send({ type: 'GUEST_READY' });
             };
@@ -1912,7 +1950,11 @@
             else connection.on('open', startNetworkPlay);
 
             // Ignore anything a replaced or cancelled link still has to say
-            connection.on('data', (data) => { if (conn === connection) handleNetworkData(data); });
+            connection.on('data', (data) => {
+                if (conn !== connection) return;
+                noteOpponentAlive(data);
+                handleNetworkData(data);
+            });
             connection.on('close', () => { if (conn === connection) window.handleQuit(true); });
             connection.on('error', () => { if (joiningConn === connection) handleJoinFailed(); });
         }
