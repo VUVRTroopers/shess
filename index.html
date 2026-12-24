@@ -2738,6 +2738,49 @@
             if (networkMode === 'HOST') sendState();
         }
 
+        // Lands any piece that has finished its hop and shoves whatever it came down on.
+        // The live game and the CPU's simulation both use this, so the CPU plans with the real rules.
+        function landHoppingPieces(bodies, onLandingHit = null) {
+            for (let b of bodies) {
+                if (!b.gameData || !b.gameData.isHopping) continue;
+
+                const dist = Math.sqrt(Math.pow(b.position.x - b.gameData.hopStartPos.x, 2) + Math.pow(b.position.y - b.gameData.hopStartPos.y, 2));
+                if (dist < b.gameData.targetHopDistance && b.speed >= 0.5) continue; // Still in the air
+
+                b.gameData.isHopping = false;
+                b.collisionFilter.mask = 0xFFFFFFFF;
+
+                Body.setVelocity(b, { x: b.velocity.x * 0.85, y: b.velocity.y * 0.85 });
+                Body.setAngularVelocity(b, b.angularVelocity * 0.85);
+
+                for (let other of bodies) {
+                    if (other === b || !other.gameData || other.gameData.isHopping || other.gameData.type === 'Wall') continue;
+
+                    let dx = other.position.x - b.position.x;
+                    let dy = other.position.y - b.position.y;
+                    let overlapDist = Math.sqrt(dx * dx + dy * dy);
+                    if (overlapDist >= b.gameData.radius + other.gameData.radius) continue;
+
+                    if (overlapDist === 0) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; overlapDist = Math.sqrt(dx*dx + dy*dy); }
+                    const nX = dx / overlapDist;
+                    const nY = dy / overlapDist;
+
+                    // --- DISTRIBUTED RECOIL PHYSICS ---
+                    // We lowered the scalar slightly from 0.08 to 0.06, because since BOTH
+                    // pieces are now moving away from each other, they will separate very quickly!
+                    const forceOnTarget = 0.06 * other.mass;
+                    const forceOnKnight = 0.06 * b.mass;
+                    Body.applyForce(other, other.position, { x: nX * forceOnTarget, y: nY * forceOnTarget });
+                    Body.applyForce(b, b.position, { x: -nX * forceOnKnight, y: -nY * forceOnKnight });
+
+                    // Knight shockwave deals flat damage
+                    other.gameData.sturdiness -= 5;
+
+                    if (onLandingHit) onLandingHit(b, other, nX, nY);
+                }
+            }
+        }
+
         const handlePointerDown = (e) => {
             if (e.button !== 0 || gameState.status !== 'PLAYING') return;
             if ((networkMode === 'GUEST' || networkMode === 'HOST') && gameState.turn !== myPlayerNumber) return;
@@ -2973,7 +3016,7 @@
                             });
                         } else {
                             clone = Bodies.circle(b.position.x, b.position.y, b.gameData.radius, {
-                                frictionAir: b.gameData.type === 'Knight' ? 0.04 : b.frictionAir, 
+                                frictionAir: b.frictionAir, 
                                 restitution: b.restitution, friction: b.friction
                             });
                             Body.setMass(clone, b.mass);
@@ -2992,36 +3035,8 @@
                             Engine.update(simEngine, 1000/60);
                             const currentSimBodies = Composite.allBodies(simEngine.world);
                             
-                            for (let b of currentSimBodies) {
-                                if (b.gameData && b.gameData.isHopping) {
-                                    const d = Math.sqrt(Math.pow(b.position.x - b.gameData.hopStartPos.x, 2) + Math.pow(b.position.y - b.gameData.hopStartPos.y, 2));
-                                    if (d >= b.gameData.targetHopDistance || b.speed < 0.5) { 
-                                        b.gameData.isHopping = false; 
-                                        b.collisionFilter.mask = 0xFFFFFFFF;
-										Body.setVelocity(b, { x: b.velocity.x * 0.85, y: b.velocity.y * 0.85 });
-										Body.setAngularVelocity(b, b.angularVelocity * 0.85);
-                                        for (let other of currentSimBodies) {
-                                            if (other === b || !other.gameData || other.gameData.isHopping || other.gameData.type === 'Wall') continue;
-                                            let ox = other.position.x - b.position.x, oy = other.position.y - b.position.y;
-                                            let odist = Math.max(0.001, Math.sqrt(ox*ox + oy*oy));
-                                            if (odist < (b.gameData.radius + other.gameData.radius)) {
-                                                let forceOnTarget = 0.015 * other.mass;
-                                                let forceOnKnight = 0.015 * b.mass;
+                            landHoppingPieces(currentSimBodies);
 
-                                                let nX = ox / odist;
-                                                let nY = oy / odist;
-
-                                                Body.applyForce(other, other.position, { x: nX * forceOnTarget, y: nY * forceOnTarget });
-                                                
-                                                Body.applyForce(b, b.position, { x: -nX * forceOnKnight, y: -nY * forceOnKnight });
-                                                
-                                                other.gameData.sturdiness -= 5;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            
                             for (let i = currentSimBodies.length - 1; i >= 0; i--) {
                                 let b = currentSimBodies[i];
                                 if (b.gameData.type === 'Wall') continue; // The wall sits outside the arena, so never treat it as out
@@ -3042,7 +3057,7 @@
                     
                     let dragDist = pMaxDrag;
                     if (simCpuPiece.gameData.type === 'Knight') {
-                        let maxH = Math.max(1, simCpuPiece.gameData.maxHop || 300);
+                        let maxH = Math.max(1, simCpuPiece.gameData.maxHop);
                         dragDist = Math.min((candidate.dist / maxH) * pMaxDrag, pMaxDrag);
                     } else if (candidate.type === 'flee' || candidate.type === 'march') { 
                         dragDist = pMaxDrag; 
@@ -3057,7 +3072,7 @@
                     if (simCpuPiece.gameData.type === 'Knight') {
                         simCpuPiece.gameData.isHopping = true;
                         simCpuPiece.gameData.hopStartPos = { x: simCpuPiece.position.x, y: simCpuPiece.position.y };
-                        simCpuPiece.gameData.targetHopDistance = dragDist / pMaxDrag * (simCpuPiece.gameData.maxHop || 300);
+                        simCpuPiece.gameData.targetHopDistance = dragDist / pMaxDrag * simCpuPiece.gameData.maxHop;
                         simCpuPiece.collisionFilter.mask = 0x0000;
                     }
                     
@@ -3113,7 +3128,7 @@
                             let pDy = bestPlayerMove.target.position.y - bestPlayerMove.piece.position.y;
                             let pAngle = Math.atan2(pDy, pDx);
                             let plyMaxDrag = bestPlayerMove.piece.gameData.maxDrag;
-                            let pDragDist = bestPlayerMove.piece.gameData.type === 'Knight' ? Math.min((bestPlayerMove.dist / Math.max(1, bestPlayerMove.piece.gameData.maxHop || 300)) * plyMaxDrag, plyMaxDrag) : plyMaxDrag;
+                            let pDragDist = bestPlayerMove.piece.gameData.type === 'Knight' ? Math.min((bestPlayerMove.dist / Math.max(1, bestPlayerMove.piece.gameData.maxHop)) * plyMaxDrag, plyMaxDrag) : plyMaxDrag;
                             
                             let pfDx = -Math.cos(pAngle) * pDragDist;
                             let pfDy = -Math.sin(pAngle) * pDragDist;
@@ -3121,7 +3136,7 @@
                             if (bestPlayerMove.piece.gameData.type === 'Knight') {
                                 bestPlayerMove.piece.gameData.isHopping = true;
                                 bestPlayerMove.piece.gameData.hopStartPos = { x: bestPlayerMove.piece.position.x, y: bestPlayerMove.piece.position.y };
-                                bestPlayerMove.piece.gameData.targetHopDistance = pDragDist / plyMaxDrag * (bestPlayerMove.piece.gameData.maxHop || 300);
+                                bestPlayerMove.piece.gameData.targetHopDistance = pDragDist / plyMaxDrag * bestPlayerMove.piece.gameData.maxHop;
                                 bestPlayerMove.piece.collisionFilter.mask = 0x0000;
                             }
 
@@ -3192,7 +3207,7 @@
             let dragDist = pMaxDrag;
 
             if (bestSimulatedMove.piece.gameData.type === 'Knight') {
-                let idealDrag = (bestSimulatedMove.dist / Math.max(1, bestSimulatedMove.piece.gameData.maxHop || 300)) * pMaxDrag;
+                let idealDrag = (bestSimulatedMove.dist / Math.max(1, bestSimulatedMove.piece.gameData.maxHop)) * pMaxDrag;
                 dragDist = Math.min(idealDrag, pMaxDrag);
             } else if (bestSimulatedMove.type === 'flee' || bestSimulatedMove.type === 'march') { 
                 dragDist = pMaxDrag; 
@@ -3225,7 +3240,7 @@
                         gameState.opponentAim = null;
                         const force = { x: -dragDx * 0.0005 * bestSimulatedMove.piece.mass, y: -dragDy * 0.0005 * bestSimulatedMove.piece.mass };
                         const isKnight = bestSimulatedMove.piece.gameData.type === 'Knight';
-                        const hopDist = dragDist / pMaxDrag * (bestSimulatedMove.piece.gameData.maxHop || 300);
+                        const hopDist = dragDist / pMaxDrag * bestSimulatedMove.piece.gameData.maxHop;
                         executeFlick(bestSimulatedMove.piece, force, isKnight, hopDist);
                         cpuConfig.isThinking = false;
                     }, 400);
@@ -3251,53 +3266,11 @@
             if (networkMode !== 'GUEST') {
                 const bodies = Composite.allBodies(engine.world);
                 
-                for (let b of bodies) {
-                    if (b.gameData && b.gameData.isHopping) {
-                        const dist = Math.sqrt(Math.pow(b.position.x - b.gameData.hopStartPos.x, 2) + Math.pow(b.position.y - b.gameData.hopStartPos.y, 2));
-                        if (dist >= b.gameData.targetHopDistance || b.speed < 0.5) { 
-                            b.gameData.isHopping = false; 
-                            b.collisionFilter.mask = 0xFFFFFFFF;
-							
-							Body.setVelocity(b, { x: b.velocity.x * 0.85, y: b.velocity.y * 0.85 });
-                            Body.setAngularVelocity(b, b.angularVelocity * 0.85);
-
-                            for (let other of bodies) {
-                                if (other === b || !other.gameData || other.gameData.isHopping || other.gameData.type === 'Wall') continue;
-
-                                let dx = other.position.x - b.position.x;
-                                let dy = other.position.y - b.position.y;
-                                let overlapDist = Math.sqrt(dx * dx + dy * dy);
-                                let sumRadii = b.gameData.radius + other.gameData.radius;
-
-                                if (overlapDist < sumRadii) {
-                                    if (overlapDist === 0) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; overlapDist = Math.sqrt(dx*dx + dy*dy); }
-                                    let nX = dx / overlapDist;
-                                    let nY = dy / overlapDist;
-
-                                    // --- NEW: DISTRIBUTED RECOIL PHYSICS ---
-                                    // We lowered the scalar slightly from 0.08 to 0.06, because since BOTH 
-                                    // pieces are now moving away from each other, they will separate very quickly!
-                                    let forceOnTarget = 0.06 * other.mass;
-                                    let forceOnKnight = 0.06 * b.mass; 
-
-                                    // Push the target piece away (Positive nX, nY)
-                                    Body.applyForce(other, other.position, { x: nX * forceOnTarget, y: nY * forceOnTarget });
-                                    
-                                    // Push the hopping piece backwards (Negative nX, nY)
-                                    Body.applyForce(b, b.position, { x: -nX * forceOnKnight, y: -nY * forceOnKnight });
-                                    // ---------------------------------------
-
-                                    // Knight shockwave deals flat damage
-                                    other.gameData.sturdiness -= 5;
-									let angleOnOther = Math.atan2(-nY, -nX) - other.angle; 
-									generateImpactCrack(other, angleOnOther);
-
-                                    AudioEngine.playClack(1.0, (b.position.x - CENTER) / (CANVAS_SIZE / 2));
-                                }
-                            }
-                        }
-                    }
-                }
+                landHoppingPieces(bodies, (knight, other, nX, nY) => {
+                    let angleOnOther = Math.atan2(-nY, -nX) - other.angle;
+                    generateImpactCrack(other, angleOnOther);
+                    AudioEngine.playClack(1.0, (knight.position.x - CENTER) / (CANVAS_SIZE / 2));
+                });
 
                 // OOB and SHATTERING CHECK
                 for (let b of bodies) {
